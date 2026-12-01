@@ -18,7 +18,7 @@ Allowlist MCP: [`docs/mcp-drive-allowlist.md`](../docs/mcp-drive-allowlist.md).
 
 Upload **resumable** para o Google Drive (não MCP, não base64). Regra SSOT: [`docs/drive-binary-upload.md`](../docs/drive-binary-upload.md).
 
-Portão duro: arquivo local **≤ 100 000 bytes** é recusado (exit ≠ 0). Depois do upload, `files.get` tem de devolver `size` > 100 000 **e** `size` igual ao arquivo local, e `md5Checksum` igual ao MD5 do arquivo local. Se o size divergir, se `md5Checksum` faltar ou divergir, ou se qualquer erro ocorrer depois que o arquivo remoto já tem `id`, o script move esse arquivo para a lixeira e falha. A causa original permanece na exceção mesmo quando a própria lixeira falha. O JSON de sucesso inclui `sha256_local`.
+Portão duro: o caminho tem de ser um **arquivo regular**. Symlink, diretório, FIFO e arquivo vazio são recusados. Arquivo local **≤ 100 000 bytes** também (exit ≠ 0). Depois do upload, `files.get` tem de devolver `size` > 100 000 **e** `size` igual ao arquivo local, e `md5Checksum` igual ao MD5 do arquivo local. Se o size divergir, se `md5Checksum` faltar ou divergir, ou se qualquer erro ocorrer depois que o arquivo remoto já tem `id`, o script move esse arquivo para a lixeira e falha. A causa original permanece na exceção mesmo quando a própria lixeira falha. O JSON de sucesso inclui `sha256_local`, `duration_ms`, `throughput_bps` (bytes por segundo) e `retry_count`.
 
 Antes de criar, o script consulta a pasta destino por arquivo com o mesmo nome e `trashed=false` (`supportsAllDrives=true`, `includeItemsFromAllDrives=true`). `--on-duplicate` define o que fazer:
 
@@ -26,7 +26,9 @@ Antes de criar, o script consulta a pasta destino por arquivo com o mesmo nome e
 |---|---|
 | `fail` (padrão) | Não envia. Erro com o id já existente. |
 | `skip` | Não envia. Reporta o id já existente (`written` falso). |
-| `replace` | Move o existente para a lixeira via `trash_file` (nunca `files.delete`) e envia o novo. O JSON registra o id movido para a lixeira. Se o upload novo falhar a verificação, o anterior permanece na lixeira. |
+| `replace` | Move o existente para a lixeira via `trash_file` (nunca `files.delete`) e envia o novo. O JSON registra o id movido para a lixeira. Se o upload novo falhar a verificação, o anterior permanece na lixeira. Se a lixeira falhar no meio, o upload **não** começa e a causa original fica preservada. |
+
+`fail` consulta de novo depois do upload. Se outro homônimo apareceu no meio, o arquivo novo vai para a lixeira. `replace` não apaga um homônimo que surgiu depois da consulta: só lista `concurrent_ids` no JSON.
 
 ### Dependências (só Path B)
 
@@ -57,7 +59,9 @@ export GOOGLE_DRIVE_OAUTH_CLIENT_SECRETS="$HOME/.config/fidalgo-hub/client_secre
 export GOOGLE_DRIVE_OAUTH_TOKEN="$HOME/.config/fidalgo-hub/drive_token.json"
 ```
 
-Na primeira corrida **com browser** o script abre o fluxo OAuth local e grava o token **só** em `GOOGLE_DRIVE_OAUTH_TOKEN` (fora do repo), com permissão `0600` (`chmod 600`: apenas o dono lê e escreve). A mesma permissão `0600` é aplicada quando o token é regravado depois de `creds.refresh(...)`. Escopo: `https://www.googleapis.com/auth/drive.file`.
+Na primeira corrida **com browser** o script abre o fluxo OAuth local e grava o token **só** em `GOOGLE_DRIVE_OAUTH_TOKEN` (fora do repo). A gravação é atômica: o JSON vai para um arquivo temporário criado já com permissão `0600` (`chmod 600`: apenas o dono lê e escreve) e só então substitui o token anterior. Uma falha no meio **não** trunca o token que já estava no disco. A mesma troca com `0600` acontece quando o token é regravado depois de `creds.refresh(...)`. Escopo: `https://www.googleapis.com/auth/drive.file`.
+
+Leitura (`files.list` / `files.get`) e lixeira (`files.update`) repetem erro transitório **429 / 500 / 502 / 503 / 504** e queda de rede, no máximo 3 tentativas, com espera crescente. Isso **não** abre um segundo `files().create`. O detalhe da política, dos fluxos de erro e do log em stderr está em [`docs/drive-binary-upload.md`](../docs/drive-binary-upload.md).
 
 Em ambiente headless (sem browser) esse fluxo não abre. Gere o token numa máquina com browser e copie o arquivo para o caminho de `GOOGLE_DRIVE_OAUTH_TOKEN` na máquina que vai rodar o upload. Não commite o token.
 

@@ -7,6 +7,22 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ---
 
+## [Unreleased] - Refinamento do upload Drive resumable (PR #37, unpublished)
+
+### Alterado
+- `scripts/drive_resumable_upload.py`: arquivo de evidência tem de ser regular. Symlink, diretório, FIFO e arquivo vazio são recusados antes de qualquer rede. Size e hashes saem do mesmo descritor, sem seguir link.
+- Token OAuth passa a ser gravado num temporário criado em `0600` e só então substitui o arquivo anterior. Falha no meio não trunca o token que já existia.
+- `files.list`, `files.get` e `files.update` repetem 429/5xx e queda de rede (3 tentativas, espera 0,25 s em dobro, teto 2 s). O chunk resumable repete na mesma sessão. Não há segundo `files().create`.
+- `fail` confere de novo depois do upload e manda o arquivo novo para a lixeira se outro homônimo apareceu. `replace` registra `concurrent_ids` e não apaga esse estranho. Lixeira parcial de duplicata não inicia o upload.
+- Query de duplicata escapa `\` antes de `'`, recusa caractere de controle e para em 20 páginas.
+- JSON de sucesso/skip inclui `duration_ms`, `throughput_bps` e `retry_count`. Stderr ganha uma linha JSON por evento, com token redigido.
+- `docs/drive-binary-upload.md`: fluxos de erro, exemplos com `<DRIVE_FOLDER_ID>`, critérios de aceite, retry e métricas. A seção de audit da OS-34 não muda. `config/drive_ids.json` não muda.
+
+### Adicionado
+- Testes offline para escape, symlink/diretório/vazio/FIFO, token atômico, retry, corrida de duplicata, lixeira parcial, log sem segredo e uma única sessão resumable.
+
+---
+
 ## [Unreleased] - Hardening upload Drive resumable P0+P1 (unpublished)
 
 ### Alterado

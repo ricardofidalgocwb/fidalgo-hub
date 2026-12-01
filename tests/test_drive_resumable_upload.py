@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 from pathlib import Path
@@ -10,16 +11,27 @@ from pathlib import Path
 import pytest
 
 from scripts.drive_resumable_upload import (
+    MAX_LIST_PAGES,
     MIN_EVIDENCE_BYTES,
+    RETRY_ATTEMPTS,
+    RETRY_BASE_SECONDS,
+    RETRY_CHUNK_NUM_RETRIES,
+    RETRY_MAX_SECONDS,
     DriveUploadError,
+    _drive_q,
+    _persist_oauth_token,
     assert_local_size,
     assert_secret_outside_repo,
     build_plan,
+    call_with_retry,
+    fetch_metadata,
     find_existing_by_name,
     load_credentials,
+    log_event,
     main,
     parse_args,
     remote_size_ok,
+    resumable_upload,
     trash_file,
     upload_and_verify,
 )
@@ -319,6 +331,9 @@ def test_upload_ok_devolve_sha256_e_nao_lixeira(tmp_path: Path):
     assert result["local_size"] == photo.stat().st_size
     assert result["sha256_local"] == sha256_local
     assert result["md5Checksum"] == md5_local
+    assert result["duration_ms"] >= 0
+    assert "throughput_bps" in result
+    assert result["retry_count"] == 0
     assert trashed == []
 
 
@@ -422,6 +437,8 @@ def test_duplicata_skip_reporta_id_sem_upload(tmp_path: Path):
     assert result["id"] == "ja-existe"
     assert result["existing_id"] == "ja-existe"
     assert result["sha256_local"] == sha256_local
+    assert result["duration_ms"] >= 0
+    assert result["throughput_bps"] is None
 
 
 def test_duplicata_replace_lixeira_antes_do_upload(tmp_path: Path):
@@ -783,3 +800,486 @@ def test_exemplos_path_b_sem_id_real_e_audit_os34_intacto():
     assert REAL_OS34_ANTES not in blob
     assert REAL_OS34_ANTES in allow
     assert "<DRIVE_FOLDER_ID>" in allow
+    assert "Fluxos de erro" in ssot
+    assert "Critérios de aceite" in ssot
+    assert "3 tentativas" in ssot
+    assert "0,25 s" in ssot
+    assert "teto de 2 s" in ssot
+    assert "duration_ms" in ssot
+    assert "throughput_bps" in ssot
+    cfg = json.loads((ROOT / "config" / "drive_ids.json").read_text(encoding="utf-8"))
+    assert cfg["os34"]["folders"]["00_Antes"] == REAL_OS34_ANTES
+    assert cfg["os34"]["notes"]["antes_audit_2026_09_04"].startswith("17 solid")
+    audit = ssot.split("## Path A", 1)[0]
+    assert REAL_OS34_ANTES in audit
+    assert "17 solid" in audit
+    assert "0 stubs" in audit
+
+
+class _HttpStatus(Exception):
+    def __init__(self, status: int, retry_after: float | None = None):
+        super().__init__(f"http {status}")
+        self.resp = type("Resp", (), {"status": status})()
+        if retry_after is not None:
+            self.retry_after = retry_after
+
+
+class _JsonCreds:
+    def __init__(self, payload: str):
+        self.payload = payload
+
+    def to_json(self) -> str:
+        return self.payload
+
+
+def _silence_sleep(monkeypatch) -> list[float]:
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "scripts.drive_resumable_upload._sleep",
+        lambda seconds: sleeps.append(seconds),
+    )
+    return sleeps
+
+
+def test_drive_q_escapa_barra_antes_da_aspa():
+    assert _drive_q("a'b.jpg") == "a\\'b.jpg"
+    assert _drive_q("a\\b") == "a\\\\b"
+    assert _drive_q("a\\'b") == "a\\\\\\'b"
+    with pytest.raises(DriveUploadError, match="controle"):
+        _drive_q("a\nb")
+
+
+def test_nome_com_controle_nao_envia(tmp_path: Path):
+    photo = _write_photo(tmp_path)
+    called: list = []
+    with pytest.raises(DriveUploadError, match="controle"):
+        upload_and_verify(
+            PARENT,
+            photo,
+            name="a\nb.jpg",
+            uploader=lambda *_a: called.append("up") or {"id": "x"},
+        )
+    assert called == []
+
+
+def test_recusa_symlink_diretorio_vazio_e_fifo(tmp_path: Path):
+    photo = _write_photo(tmp_path)
+    link = tmp_path / "atalho.jpg"
+    link.symlink_to(photo)
+    with pytest.raises(DriveUploadError, match="symlink"):
+        assert_local_size(link)
+    called: list = []
+    with pytest.raises(DriveUploadError, match="symlink"):
+        upload_and_verify(
+            PARENT,
+            link,
+            uploader=lambda *_a: called.append("up"),
+        )
+    assert called == []
+    with pytest.raises(DriveUploadError, match="diretório"):
+        assert_local_size(tmp_path)
+    empty = tmp_path / "vazio.jpg"
+    empty.write_bytes(b"")
+    with pytest.raises(DriveUploadError, match="vazio"):
+        assert_local_size(empty)
+    fifo = tmp_path / "tubo"
+    os.mkfifo(fifo)
+    with pytest.raises(DriveUploadError, match="arquivo regular"):
+        assert_local_size(fifo)
+
+
+def test_cli_dry_run_recusa_symlink(tmp_path: Path, capsys):
+    photo = _write_photo(tmp_path)
+    link = tmp_path / "atalho.jpg"
+    link.symlink_to(photo)
+    rc = main(["--parent", PARENT, "--file", str(link), "--dry-run"])
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "symlink" in out
+    assert REAL_OS34_ANTES not in out
+
+
+def test_retry_503_depois_sucesso(monkeypatch):
+    sleeps = _silence_sleep(monkeypatch)
+    calls = {"n": 0}
+
+    def run():
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise _HttpStatus(503)
+        return {"ok": True}
+
+    assert call_with_retry(run, op="files.get") == {"ok": True}
+    assert calls["n"] == 3
+    assert sleeps == [RETRY_BASE_SECONDS, RETRY_BASE_SECONDS * 2]
+
+
+def test_retry_403_e_file_not_found_nao_repetem(monkeypatch):
+    sleeps = _silence_sleep(monkeypatch)
+    calls = {"n": 0}
+
+    def forbidden():
+        calls["n"] += 1
+        raise _HttpStatus(403)
+
+    with pytest.raises(_HttpStatus):
+        call_with_retry(forbidden, op="files.get")
+    assert calls["n"] == 1
+    assert sleeps == []
+
+    def missing():
+        calls["n"] += 1
+        raise FileNotFoundError("sumiu")
+
+    with pytest.raises(FileNotFoundError):
+        call_with_retry(missing, op="files.get")
+    assert calls["n"] == 2
+
+
+def test_retry_429_respeita_teto(monkeypatch):
+    sleeps = _silence_sleep(monkeypatch)
+    calls = {"n": 0}
+
+    def run():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _HttpStatus(429, retry_after=9)
+        return "ok"
+
+    assert call_with_retry(run, op="files.list") == "ok"
+    assert sleeps == [RETRY_MAX_SECONDS]
+
+
+def test_retry_esgota_e_conexao_repete(monkeypatch):
+    sleeps = _silence_sleep(monkeypatch)
+    calls = {"n": 0}
+
+    def always():
+        calls["n"] += 1
+        raise _HttpStatus(500)
+
+    with pytest.raises(_HttpStatus):
+        call_with_retry(always, op="files.update")
+    assert calls["n"] == RETRY_ATTEMPTS
+    assert len(sleeps) == RETRY_ATTEMPTS - 1
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] == RETRY_ATTEMPTS + 1:
+            raise ConnectionError("reset")
+        return "ok"
+
+    assert call_with_retry(flaky, op="files.get") == "ok"
+
+
+def test_files_get_retenta_execute_sem_segundo_get(monkeypatch):
+    _silence_sleep(monkeypatch)
+
+    class _Api:
+        def __init__(self):
+            self.gets = 0
+            self.execs = 0
+
+        def get(self, **_kwargs):
+            self.gets += 1
+            return self
+
+        def execute(self):
+            self.execs += 1
+            if self.execs < 3:
+                raise _HttpStatus(503)
+            return {"id": "f", "size": "1"}
+
+    class _Svc:
+        def __init__(self):
+            self.api = _Api()
+
+        def files(self):
+            return self.api
+
+    svc = _Svc()
+    meta = fetch_metadata(svc, "f")
+    assert meta["id"] == "f"
+    assert svc.api.gets == 1
+    assert svc.api.execs == 3
+
+
+def test_trash_retenta_execute_sem_segundo_update(monkeypatch):
+    _silence_sleep(monkeypatch)
+
+    class _Api:
+        def __init__(self):
+            self.updates = 0
+            self.execs = 0
+
+        def update(self, **kwargs):
+            self.updates += 1
+            assert kwargs["body"] == {"trashed": True}
+            assert kwargs["supportsAllDrives"] is True
+            return self
+
+        def delete(self, **_kwargs):
+            raise AssertionError("files().delete é proibido")
+
+        def execute(self):
+            self.execs += 1
+            if self.execs == 1:
+                raise _HttpStatus(503)
+            return {}
+
+    class _Svc:
+        def __init__(self):
+            self.api = _Api()
+
+        def files(self):
+            return self.api
+
+    svc = _Svc()
+    trash_file(svc, "abc")
+    assert svc.api.updates == 1
+    assert svc.api.execs == 2
+
+
+def test_listagem_para_no_teto_de_paginas():
+    class _Req:
+        def __init__(self):
+            self.n = 0
+
+        def execute(self):
+            self.n += 1
+            return {"files": [], "nextPageToken": f"t{self.n}"}
+
+    class _Files:
+        def __init__(self):
+            self.req = _Req()
+            self.lists = 0
+
+        def list(self, **_kwargs):
+            self.lists += 1
+            return self.req
+
+    class _Svc:
+        def __init__(self):
+            self.api = _Files()
+
+        def files(self):
+            return self.api
+
+    svc = _Svc()
+    with pytest.raises(DriveUploadError, match="páginas"):
+        find_existing_by_name(svc, PARENT, "foto.jpg")
+    assert svc.api.lists == MAX_LIST_PAGES
+    assert svc.api.req.n == MAX_LIST_PAGES
+
+
+def test_token_atomico_ja_nasce_0600(tmp_path: Path, monkeypatch):
+    token = tmp_path / "drive_token.json"
+    token.write_text('{"token": "old"}', encoding="utf-8")
+    os.chmod(token, 0o644)
+    seen: dict = {}
+    real_replace = os.replace
+
+    def spy(src, dst):
+        seen["mode"] = stat.S_IMODE(Path(src).stat().st_mode)
+        seen["old"] = Path(dst).read_text(encoding="utf-8")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("scripts.drive_resumable_upload.os.replace", spy)
+    old_umask = os.umask(0o777)
+    try:
+        _persist_oauth_token(token, _JsonCreds('{"token": "new"}'))
+    finally:
+        os.umask(old_umask)
+    assert seen["mode"] == 0o600
+    assert seen["old"] == '{"token": "old"}'
+    assert token.read_text(encoding="utf-8") == '{"token": "new"}'
+    assert stat.S_IMODE(token.stat().st_mode) == 0o600
+    assert list(tmp_path.glob(".drive_token.json.tmp-*")) == []
+
+
+def test_token_falha_de_escrita_nao_trunca(tmp_path: Path, monkeypatch):
+    token = tmp_path / "drive_token.json"
+    token.write_text('{"token": "old"}', encoding="utf-8")
+
+    def boom(_fd, _payload):
+        raise OSError("disco cheio")
+
+    monkeypatch.setattr("scripts.drive_resumable_upload._write_all", boom)
+    with pytest.raises(OSError, match="disco cheio"):
+        _persist_oauth_token(token, _JsonCreds('{"token": "new"}'))
+    assert token.read_text(encoding="utf-8") == '{"token": "old"}'
+    assert list(tmp_path.glob(".drive_token.json.tmp-*")) == []
+
+
+def test_corrida_em_fail_manda_o_novo_para_a_lixeira(tmp_path: Path):
+    photo = _write_photo(tmp_path)
+    md5_local, _sha = _hex(photo)
+    state = {"n": 0}
+    trashed: list[str] = []
+
+    def finder(_svc, _parent, _name):
+        state["n"] += 1
+        if state["n"] == 1:
+            return []
+        return [
+            {"id": "file-novo", "name": photo.name},
+            {"id": "corrida", "name": photo.name},
+        ]
+
+    with pytest.raises(DriveUploadError, match="outro arquivo") as exc:
+        upload_and_verify(
+            PARENT,
+            photo,
+            on_duplicate="fail",
+            duplicate_finder=finder,
+            uploader=lambda *_a: {"id": "file-novo"},
+            metadata_fetcher=lambda _svc, file_id: _meta(
+                file_id, photo.stat().st_size, md5_local
+            ),
+            trasher=lambda _svc, file_id: trashed.append(file_id),
+        )
+    assert state["n"] == 2
+    assert trashed == ["file-novo"]
+    assert "corrida" in str(exc.value)
+
+
+def test_replace_parcial_nao_envia_e_preserva_causa(tmp_path: Path):
+    photo = _write_photo(tmp_path)
+    log: list[str] = []
+
+    def finder(_svc, _parent, _name):
+        return [
+            {"id": "old-a", "name": photo.name},
+            {"id": "old-b", "name": photo.name},
+        ]
+
+    def trash(_svc, file_id):
+        if file_id == "old-b":
+            raise RuntimeError("lixeira caiu")
+        log.append(file_id)
+
+    with pytest.raises(DriveUploadError, match="Já na lixeira: old-a") as exc:
+        upload_and_verify(
+            PARENT,
+            photo,
+            on_duplicate="replace",
+            duplicate_finder=finder,
+            uploader=lambda *_a: log.append("upload") or {"id": "novo"},
+            trasher=trash,
+        )
+    assert log == ["old-a"]
+    assert isinstance(exc.value.__cause__, RuntimeError)
+    assert str(exc.value.__cause__) == "lixeira caiu"
+
+
+def test_replace_reporta_homonimo_posterior_sem_apagar_o_novo(tmp_path: Path):
+    photo = _write_photo(tmp_path, extra=8, name="caixa.jpg")
+    md5_local, sha256_local = _hex(photo)
+    state = {"n": 0}
+    trashed: list[str] = []
+
+    def finder(_svc, _parent, name):
+        state["n"] += 1
+        if state["n"] == 1:
+            return [{"id": "old-a", "name": name}]
+        return [
+            {"id": "old-a", "name": name},
+            {"id": "file-novo", "name": name},
+            {"id": "outro", "name": name},
+        ]
+
+    result = upload_and_verify(
+        PARENT,
+        photo,
+        name="caixa.jpg",
+        on_duplicate="replace",
+        duplicate_finder=finder,
+        uploader=lambda *_a: {"id": "file-novo"},
+        metadata_fetcher=lambda _svc, file_id: _meta(
+            file_id, photo.stat().st_size, md5_local, name="caixa.jpg"
+        ),
+        trasher=lambda _svc, file_id: trashed.append(file_id),
+    )
+    assert trashed == ["old-a"]
+    assert result["id"] == "file-novo"
+    assert result["concurrent_ids"] == ["outro"]
+    assert result["sha256_local"] == sha256_local
+    assert result["written"] is True
+
+
+def test_recheck_que_falha_nao_apaga_arquivo_integro(tmp_path: Path):
+    photo = _write_photo(tmp_path)
+    md5_local, _sha = _hex(photo)
+    state = {"n": 0}
+    trashed: list[str] = []
+
+    def finder(_svc, _parent, _name):
+        state["n"] += 1
+        if state["n"] == 1:
+            return []
+        raise RuntimeError("listagem caiu")
+
+    result = upload_and_verify(
+        PARENT,
+        photo,
+        on_duplicate="fail",
+        duplicate_finder=finder,
+        uploader=lambda *_a: {"id": "file-ok"},
+        metadata_fetcher=lambda _svc, file_id: _meta(
+            file_id, photo.stat().st_size, md5_local
+        ),
+        trasher=lambda _svc, file_id: trashed.append(file_id),
+    )
+    assert state["n"] == 2
+    assert trashed == []
+    assert result["id"] == "file-ok"
+    assert result["duplicate_recheck"] == "failed"
+    assert result["sha256_local"]
+
+
+def test_log_redige_token(capsys):
+    log_event(
+        "probe",
+        access_token="super-secret",
+        note="prefixo ya29.ABCDEF_123 e Bearer abc.def e refresh_token=zzz",
+    )
+    err = capsys.readouterr().err
+    assert "super-secret" not in err
+    assert "ya29." not in err
+    assert "abc.def" not in err
+    assert "zzz" not in err
+    assert "probe" in err
+    assert "[redigido]" in err
+
+
+def test_resumable_reusa_a_mesma_sessao(monkeypatch, tmp_path: Path):
+    photo = _write_photo(tmp_path)
+    calls: list = []
+
+    class _Media:
+        def __init__(self, *_args, **_kwargs):
+            self.resumable = True
+            calls.append("media")
+
+    class _Request:
+        def next_chunk(self, num_retries=0):
+            calls.append(("chunk", num_retries))
+            return None, {"id": "abc", "name": photo.name}
+
+    class _Files:
+        def create(self, **_kwargs):
+            calls.append("create")
+            return _Request()
+
+    class _Svc:
+        def files(self):
+            return _Files()
+
+    monkeypatch.setattr(
+        "scripts.drive_resumable_upload._google_modules",
+        lambda: {"MediaFileUpload": _Media},
+    )
+    result = resumable_upload(_Svc(), PARENT, photo, photo.name)
+    assert result["id"] == "abc"
+    assert calls.count("create") == 1
+    assert ("chunk", RETRY_CHUNK_NUM_RETRIES) in calls
