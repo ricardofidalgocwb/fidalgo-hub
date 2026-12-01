@@ -7,6 +7,37 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ---
 
+## [Unreleased] - Refinamento do upload Drive resumable (PR #37, unpublished)
+
+### Alterado
+- `scripts/drive_resumable_upload.py`: arquivo de evidência tem de ser regular. Symlink, diretório, FIFO e arquivo vazio são recusados antes de qualquer rede. Size e hashes saem do mesmo descritor, sem seguir link.
+- Token OAuth passa a ser gravado num temporário criado em `0600` e só então substitui o arquivo anterior. Falha no meio não trunca o token que já existia.
+- `files.list`, `files.get` e `files.update` repetem 429/5xx e queda de rede (3 tentativas, espera 0,25 s em dobro, teto 2 s). O chunk resumable repete na mesma sessão. Não há segundo `files().create`.
+- `fail` confere de novo depois do upload e manda o arquivo novo para a lixeira se outro homônimo apareceu. `replace` registra `concurrent_ids` e não apaga esse estranho. Lixeira parcial de duplicata não inicia o upload.
+- Query de duplicata escapa `\` antes de `'`, recusa caractere de controle e para em 20 páginas.
+- JSON de sucesso/skip inclui `duration_ms`, `throughput_bps` e `retry_count`. Stderr ganha uma linha JSON por evento, com token redigido.
+- `docs/drive-binary-upload.md`: fluxos de erro, exemplos com `<DRIVE_FOLDER_ID>`, critérios de aceite, retry e métricas. A seção de audit da OS-34 não muda. `config/drive_ids.json` não muda.
+
+### Adicionado
+- Testes offline para escape, symlink/diretório/vazio/FIFO, token atômico, retry, corrida de duplicata, lixeira parcial, log sem segredo e uma única sessão resumable.
+
+---
+
+## [Unreleased] - Hardening upload Drive resumable P0+P1 (unpublished)
+
+### Alterado
+- `scripts/drive_resumable_upload.py`: `--parent` obrigatório, sem ID padrão da OS-34 e sem o ID no `--help`. Validação local recusa vazio, espaços, URL e formato que não seja o ID da pasta. Depois do upload exige `size` > 100 000, `size` igual ao arquivo local e MD5 local igual a `md5Checksum` (ausente ou divergente vai para a lixeira). O JSON inclui `sha256_local`.
+- `--on-duplicate {fail,skip,replace}` (padrão `fail`) consulta duplicata com o mesmo nome e `trashed=false` antes de criar (`supportsAllDrives` e `includeItemsFromAllDrives`). `replace` usa `trash_file`, nunca `files.delete`, e registra o id movido para a lixeira.
+- Qualquer exceção depois que o `file_id` remoto já existe tenta a lixeira e relança preservando a causa original, inclusive se a própria lixeira falhar.
+- Token OAuth é regravado depois de `creds.refresh(...)` e fica com permissão `0600` sempre que o arquivo de token é gravado.
+- Exemplos copiáveis de comando Path B em `scripts/README.md`, `docs/drive-binary-upload.md`, `README.md` e `docs/mcp-drive-allowlist.md` usam `<DRIVE_FOLDER_ID>`. A seção de audit da OS-34 em `docs/drive-binary-upload.md` permanece. `config/drive_ids.json` não muda.
+
+### Adicionado
+- `tests/test_drive_resumable_upload.py`: MD5 divergente, size acima do limiar mas diferente do local, `md5Checksum` ausente, caminho feliz com `sha256_local`, duplicata `fail`/`skip`/`replace`, `RuntimeError` de API acionando a lixeira, falha dupla da lixeira com a causa original, token `0600` e regravação após `refresh`, `--parent` vazio e URL, regressão de CLI com ID sintético. Suíte offline, sem rede.
+- Sem n8n, sem escrita no Notion, sem publish e sem secrets no git. Lote `--dir` / `--os` / `--subpasta` fica para uma PR futura.
+
+---
+
 ## [Unreleased] - Apparel moodboard 13/13 + mock HTML unpublished (HUB-apparel-heros-1709)
 
 ### Adicionado
