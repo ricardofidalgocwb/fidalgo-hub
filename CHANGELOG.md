@@ -7,6 +7,21 @@ e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ---
 
+## [Unreleased] - Hardening upload Drive resumable P0+P1 (unpublished)
+
+### Alterado
+- `scripts/drive_resumable_upload.py`: `--parent` obrigatório, sem ID padrão da OS-34 e sem o ID no `--help`. Validação local recusa vazio, espaços, URL e formato que não seja o ID da pasta. Depois do upload exige `size` > 100 000, `size` igual ao arquivo local e MD5 local igual a `md5Checksum` (ausente ou divergente vai para a lixeira). O JSON inclui `sha256_local`.
+- `--on-duplicate {fail,skip,replace}` (padrão `fail`) consulta duplicata com o mesmo nome e `trashed=false` antes de criar (`supportsAllDrives` e `includeItemsFromAllDrives`). `replace` usa `trash_file`, nunca `files.delete`, e registra o id movido para a lixeira.
+- Qualquer exceção depois que o `file_id` remoto já existe tenta a lixeira e relança preservando a causa original, inclusive se a própria lixeira falhar.
+- Token OAuth é regravado depois de `creds.refresh(...)` e fica com permissão `0600` sempre que o arquivo de token é gravado.
+- Exemplos copiáveis de comando Path B em `scripts/README.md`, `docs/drive-binary-upload.md`, `README.md` e `docs/mcp-drive-allowlist.md` usam `<DRIVE_FOLDER_ID>`. A seção de audit da OS-34 em `docs/drive-binary-upload.md` permanece. `config/drive_ids.json` não muda.
+
+### Adicionado
+- `tests/test_drive_resumable_upload.py`: MD5 divergente, size acima do limiar mas diferente do local, `md5Checksum` ausente, caminho feliz com `sha256_local`, duplicata `fail`/`skip`/`replace`, `RuntimeError` de API acionando a lixeira, falha dupla da lixeira com a causa original, token `0600` e regravação após `refresh`, `--parent` vazio e URL, regressão de CLI com ID sintético. Suíte offline, sem rede.
+- Sem n8n, sem escrita no Notion, sem publish e sem secrets no git. Lote `--dir` / `--os` / `--subpasta` fica para uma PR futura.
+
+---
+
 ## [Unreleased] - Apparel moodboard 13/13 + mock HTML unpublished (HUB-apparel-heros-1709)
 
 ### Adicionado

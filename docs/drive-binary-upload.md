@@ -60,20 +60,22 @@ Usa a API Drive **resumable** (`uploadType=resumable` / `MediaFileUpload(resumab
 ```bash
 # Recusa local se o arquivo tiver ≤ 100 KB (exit ≠ 0). Sem rede.
 python scripts/drive_resumable_upload.py \
-  --parent 1pYlbPeFcp2RyB1ZqEn9RNFBZ8Y7YccE- \
+  --parent "<DRIVE_FOLDER_ID>" \
   --file /caminho/local/antes_caixa_fusiveis.jpg \
   --dry-run
 
 # Upload de verdade (exige credencial local — ver scripts/README.md)
 python scripts/drive_resumable_upload.py \
-  --parent 1pYlbPeFcp2RyB1ZqEn9RNFBZ8Y7YccE- \
+  --parent "<DRIVE_FOLDER_ID>" \
   --file /caminho/local/antes_caixa_fusiveis.jpg \
   --name "OS-34_Antes_caixa_fusiveis.jpg"
 ```
 
-Depois do upload o script busca metadados e exige `size` > 100 000. Se falhar, **move o arquivo para a lixeira do Drive** e sai com erro. Sem stub no lugar da prova.
+Depois do upload o script busca metadados e exige `size` > 100 000 **e** `size` igual ao arquivo local. Calcula o MD5 local e exige o mesmo valor em `md5Checksum`. Se o size divergir, se `md5Checksum` faltar ou divergir, ou se qualquer erro ocorrer depois que o arquivo remoto já existe, **move o arquivo para a lixeira do Drive** e sai com erro (a causa original é preservada mesmo se a lixeira falhar). O JSON de sucesso inclui `sha256_local`. Sem stub no lugar da prova.
 
-Dry-run **só imprime o plano** (pasta, nome, bytes locais, se passaria no portão). Não chama a API.
+Se já existir arquivo com o mesmo nome e `trashed=false` na pasta, `--on-duplicate` decide: `fail` (padrão; não envia), `skip` (não envia e reporta o id) ou `replace` (move o existente para a lixeira e envia o novo; nunca `files.delete`).
+
+Dry-run **só imprime o plano** (pasta, nome, bytes locais, se passaria no portão). Não chama a API. O ID da pasta no comando é o placeholder `<DRIVE_FOLDER_ID>`. O ID real de OS-34 `00_Antes` fica na seção de audit acima e em `config/drive_ids.json` — não é default do CLI.
 
 ---
 
